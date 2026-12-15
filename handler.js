@@ -18,6 +18,35 @@ import store from './lib/store.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const BOT_START_TIME = Date.now();
+let LAST_CONNECTED_AT = BOT_START_TIME;
+const STALE_MESSAGE_MAX_AGE_MS = 60 * 1000;
+const CLOCK_SKEW_TOLERANCE_MS = 10 * 1000;
+
+export const markSocketConnected = () => {
+    LAST_CONNECTED_AT = Date.now();
+};
+
+function extractTimestampMs(rawTs) {
+    if (rawTs == null) return 0;
+    let sec = 0;
+    if (typeof rawTs === 'number') {
+        sec = rawTs;
+    } else if (typeof rawTs === 'bigint') {
+        sec = Number(rawTs);
+    } else if (typeof rawTs === 'string') {
+        sec = Number(rawTs);
+    } else if (typeof rawTs === 'object') {
+        if (typeof rawTs.toNumber === 'function') {
+            sec = rawTs.toNumber();
+        } else if (typeof rawTs.low === 'number') {
+            sec = rawTs.low >>> 0;
+        }
+    }
+    if (!Number.isFinite(sec) || sec <= 0) return 0;
+    return sec > 1e12 ? sec : sec * 1000;
+}
+
 const plugins = new Map();
 global.plugins = plugins;
 
@@ -82,6 +111,13 @@ global.reloadPlugins = async () => {
     plugins.clear();
     await loadPlugins(path.join(__dirname, 'plugins'));
     await loadSpecialPlugins(path.join(__dirname, 'plugins'));
+    try {
+        if (!global.groupHooks) global.groupHooks = {};
+        const w = await import('./plugins/group/setwelcome.js?update=' + Date.now());
+        if (w.runWelcome) global.groupHooks.welcome = w.runWelcome;
+        const g = await import('./plugins/group/setgoodbye.js?update=' + Date.now());
+        if (g.runGoodbye) global.groupHooks.goodbye = g.runGoodbye;
+    } catch (_) {}
     return plugins.size;
 };
 
@@ -178,6 +214,16 @@ export const handler = async (denn, m) => {
 
         if (m.sender && m.senderAlt) store.saveLidMapping(m.sender, m.senderAlt);
         if (rawJid && m.chatAlt) store.saveLidMapping(rawJid, m.chatAlt);
+
+        const msgTimestamp = extractTimestampMs(m.messageTimestamp);
+        if (msgTimestamp > 0) {
+            const now = Date.now();
+            const readyCutoff = Math.max(BOT_START_TIME, LAST_CONNECTED_AT) - CLOCK_SKEW_TOLERANCE_MS;
+            if (msgTimestamp < readyCutoff || (now - msgTimestamp) > STALE_MESSAGE_MAX_AGE_MS) {
+                if (m.key?.id) store.markMessageProcessed(m.chat, m.key.id, false);
+                return;
+            }
+        }
 
         m.mtype = type;
 
@@ -442,13 +488,18 @@ export const handler = async (denn, m) => {
             }
         }
 
-        if (!body || typeof body !== 'string') return;
-        if (!isCommand) return;
+        if (!body || typeof body !== 'string' || !isCommand) {
+            if (m.key?.id) store.markMessageProcessed(m.chat, m.key.id, false);
+            return;
+        }
 
         const prefix = prefixMatch[0];
         const args = body.slice(prefix.length).trim().split(/ +/);
         const command = args.shift()?.toLowerCase();
-        if (!command) return;
+        if (!command) {
+            if (m.key?.id) store.markMessageProcessed(m.chat, m.key.id, false);
+            return;
+        }
         const text = args.join(' ');
 
         if (global.db && global.db.public === false && !isOwner) return;
@@ -474,6 +525,14 @@ export const handler = async (denn, m) => {
         const qmsg = (m.quoted?.msg || m.quoted);
 
         const plugin = plugins.get(command);
+        if (!plugin) {
+            if (m.key?.id) store.markMessageProcessed(m.chat, m.key.id, false);
+            return;
+        }
+        if (m.key?.id) {
+            if (store.isMessageProcessed(m.chat, m.key.id, true)) return;
+            store.markMessageProcessed(m.chat, m.key.id, true);
+        }
         if (plugin) {
             if (plugin.groupOnly && !m.isGroup) {
                 return await safeDeliver('❌ Fitur ini hanya bisa digunakan di dalam grup!');
@@ -549,12 +608,13 @@ export const handler = async (denn, m) => {
                 return await safeDeliver(global.msg?.owner || '❌ Fitur ini khusus Owner!');
             }
 
+            let timeoutId;
             try {
                 const execFn = plugin.execute || plugin.run || plugin.handler;
                 if (typeof execFn === 'function') {
-                    const timeoutPromise = new Promise((_, reject) =>
-                        setTimeout(() => reject(new Error('Timeout plugin (maks 60 detik)')), 60000)
-                    );
+                    const timeoutPromise = new Promise((_, reject) => {
+                        timeoutId = setTimeout(() => reject(new Error('Timeout plugin (maks 60 detik)')), 60000);
+                    });
                     await Promise.race([
                         execFn(denn, m, { args, text, prefix, command, isOwner, isPremium, mime, qmsg, checkAdmin, getTarget, botNumber }),
                         timeoutPromise
@@ -565,6 +625,8 @@ export const handler = async (denn, m) => {
                 try {
                     await m.reply(`❌ Terjadi error saat menjalankan fitur *${command}*.\n\n_Log Error:_\n${err.message}`);
                 } catch (_) {}
+            } finally {
+                if (timeoutId) clearTimeout(timeoutId);
             }
         }
     } catch (e) {

@@ -1,0 +1,10 @@
+node_modules/
+session/
+temp/
+*.db
+*.db-shm
+*.db-wal
+*.bak
+*.tmp
+*.log
+.env

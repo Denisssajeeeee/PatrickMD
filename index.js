@@ -26,7 +26,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { initDatabase, saveDatabase } from './lib/database.js';
-import { handler, pluginsReady } from './handler.js';
+import { handler, pluginsReady, markSocketConnected } from './handler.js';
 import { sendFakeQuoted } from './lib/fakequoted.js';
 import { onCall } from './plugins/_callnotifier.js';
 import store, {
@@ -48,31 +48,165 @@ const LIBSIGNAL_NOISE_PATTERNS = [
     'Closing open session in favor of incoming prekey bundle',
     'Decrypted message with closed session.',
     'Migrating session to:',
-    'SessionEntry {'
+    'SessionEntry {',
+    'Session error:',
+    'Failed to decrypt message with any known session',
+    'Bad MAC',
+    'No matching sessions',
+    'MessageCounterError'
 ];
+
+const BAD_MAC_SIGNAL_RE = /Bad MAC|Session error:|Failed to decrypt message with any known session|No matching sessions|MessageCounterError/;
+const SIGNAL_ADDRESS_RE = /\b(\d{6,}(?:_\d+)?\.\d+)\b/g;
+const BAD_MAC_WINDOW_MS = 60 * 1000;
+const BAD_MAC_HEAL_COOLDOWN_MS = 120 * 1000;
+const BAD_MAC_THRESHOLD = 3;
+const BAD_MAC_TRACKER_MAX = 200;
+const badMacTracker = new Map();
+let originalConsoleLog = console.log.bind(console);
+
+const extractArgText = (arg) => {
+    if (typeof arg === 'string') return arg;
+    if (arg instanceof Error || (arg && typeof arg === 'object' && (arg.message || arg.stack))) {
+        return `${arg.message || ''}\n${arg.stack || ''}`;
+    }
+    return '';
+};
 
 const isLibsignalNoise = (args) => {
     for (const arg of args) {
-        if (typeof arg === 'string' && LIBSIGNAL_NOISE_PATTERNS.some((p) => arg.includes(p))) {
+        if (arg && typeof arg === 'object' && arg.constructor?.name === 'SessionEntry') {
             return true;
         }
-        if (arg && typeof arg === 'object' && arg.constructor?.name === 'SessionEntry') {
+        const text = extractArgText(arg);
+        if (text && LIBSIGNAL_NOISE_PATTERNS.some((p) => text.includes(p))) {
             return true;
         }
     }
     return false;
 };
 
+const recordBadMacSignal = (args) => {
+    let combined = '';
+    for (const arg of args) {
+        const t = extractArgText(arg);
+        if (t) combined += (combined ? '\n' : '') + t;
+    }
+    if (!combined || !BAD_MAC_SIGNAL_RE.test(combined)) return;
+
+    const now = Date.now();
+    const addresses = new Set();
+    let match;
+    SIGNAL_ADDRESS_RE.lastIndex = 0;
+    while ((match = SIGNAL_ADDRESS_RE.exec(combined)) !== null) {
+        addresses.add(match[1]);
+    }
+    if (addresses.size === 0) return;
+
+    for (const addr of addresses) {
+        let entry = badMacTracker.get(addr);
+        if (!entry) {
+            if (badMacTracker.size >= BAD_MAC_TRACKER_MAX) {
+                const oldestKey = badMacTracker.keys().next().value;
+                badMacTracker.delete(oldestKey);
+            }
+            entry = { timestamps: [], lastHealedAt: 0 };
+            badMacTracker.set(addr, entry);
+        }
+        entry.timestamps = entry.timestamps.filter((ts) => now - ts <= BAD_MAC_WINDOW_MS);
+        entry.timestamps.push(now);
+
+        if (entry.timestamps.length >= BAD_MAC_THRESHOLD && now - entry.lastHealedAt > BAD_MAC_HEAL_COOLDOWN_MS) {
+            entry.lastHealedAt = now;
+            entry.timestamps = [];
+            try {
+                const deleted = store.deleteSignalSession(addr);
+                if (deleted > 0) {
+                    originalConsoleLog(chalk.yellow(`🔧 Auto-heal sesi Signal bermasalah (${addr}, ${deleted} entri dihapus).`));
+                }
+            } catch (_) {}
+        }
+    }
+};
+
 function installConsoleNoiseFilter() {
     for (const method of ['log', 'info', 'warn', 'error']) {
         const original = console[method].bind(console);
+        if (method === 'log') originalConsoleLog = original;
         console[method] = (...args) => {
+            if (method === 'error' || method === 'warn' || method === 'log') {
+                recordBadMacSignal(args);
+            }
             if (isLibsignalNoise(args)) return;
             original(...args);
         };
     }
 }
 installConsoleNoiseFilter();
+
+function isProcessAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (err) {
+        return err?.code === 'EPERM';
+    }
+}
+
+function acquireSingleInstanceLock() {
+    const lockPath = path.join(store.getSessionDir(), '.patrick.pid.lock');
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            const fd = fs.openSync(lockPath, 'wx');
+            try {
+                fs.writeFileSync(
+                    fd,
+                    JSON.stringify({ pid: process.pid, startedAt: Date.now() }),
+                    'utf8'
+                );
+            } finally {
+                fs.closeSync(fd);
+            }
+            break;
+        } catch (err) {
+            if (err?.code !== 'EEXIST') return () => {};
+            let existingPid = 0;
+            try {
+                const raw = fs.readFileSync(lockPath, 'utf8');
+                existingPid = Number(JSON.parse(raw)?.pid || parseInt(raw, 10) || 0);
+            } catch {}
+
+            if (existingPid > 0 && existingPid !== process.pid && isProcessAlive(existingPid)) {
+                console.error(
+                    chalk.red(`❌ Instance PatrickMD lain sudah berjalan (PID ${existingPid}). Hentikan instance lama dulu agar sesi tidak bentrok (440/401).`)
+                );
+                process.exit(1);
+            }
+
+            try {
+                fs.unlinkSync(lockPath);
+            } catch {}
+        }
+    }
+
+    let released = false;
+    const release = () => {
+        if (released) return;
+        released = true;
+        try {
+            const raw = fs.readFileSync(lockPath, 'utf8');
+            const ownerPid = Number(JSON.parse(raw)?.pid || 0);
+            if (!ownerPid || ownerPid === process.pid) {
+                fs.unlinkSync(lockPath);
+            }
+        } catch {}
+    };
+    process.once('exit', release);
+    return release;
+}
 
 async function promptInput(questionText) {
     const rl = readline.createInterface({ input, output });
@@ -126,11 +260,15 @@ let consecutive401 = 0;
 let hasEverOpened = false;
 let hasFollowedChannels = false;
 let isGracefulShutdown = false;
+let isStartingSession = false;
 let lastFrameAt = Date.now();
+let lastSnapshotAt = 0;
 let stabilityTimer = null;
 let pairingCodeRequested = false;
 let cachedPhoneNumber = '';
 let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
+const WA_VERSION_TTL_MS = 6 * 60 * 60 * 1000;
 
 let credsSaveQueue = Promise.resolve();
 let credsSaveTimer = null;
@@ -189,22 +327,26 @@ function teardownSocket(sock) {
 }
 
 async function resolveBaileysVersion() {
-    if (cachedWaVersion) return cachedWaVersion;
+    if (cachedWaVersion && Date.now() - cachedWaVersionAt < WA_VERSION_TTL_MS) {
+        return cachedWaVersion;
+    }
     try {
         const res = await Promise.race([
             fetchLatestBaileysVersion(),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('version fetch timeout')), 10000))
+            new Promise((_, reject) => setTimeout(() => reject(new Error('version fetch timeout')), 6000))
         ]);
         if (res?.version) {
             cachedWaVersion = res.version;
+            cachedWaVersionAt = Date.now();
             return cachedWaVersion;
         }
     } catch (_) {}
-    return undefined;
+    return cachedWaVersion || undefined;
 }
 
 async function startSesi() {
-    if (isGracefulShutdown) return null;
+    if (isGracefulShutdown || isStartingSession) return null;
+    isStartingSession = true;
 
     const connSeq = ++activeConnSeq;
     if (currentSock) {
@@ -213,6 +355,7 @@ async function startSesi() {
     }
 
     try {
+        await flushCredsNow();
         let auth = await store.getAuthState();
         if (isIncompletePairingCreds(auth.state.creds)) {
             console.log(chalk.yellow('⚠️ Sesi setengah-paired terdeteksi, membersihkan creds sementara...'));
@@ -283,12 +426,24 @@ async function startSesi() {
 
         if (typeof denn.groupMetadata === 'function') {
             const rawGroupMetadata = denn.groupMetadata.bind(denn);
+            const groupMetaInFlight = new Map();
             denn.groupMetadata = async (jid) => {
-                const data = await rawGroupMetadata(jid);
-                if (data && jid) {
-                    store.saveGroupMetadata(jid, data);
+                if (jid && groupMetaInFlight.has(jid)) {
+                    return await groupMetaInFlight.get(jid);
                 }
-                return data;
+                const promise = (async () => {
+                    try {
+                        const data = await rawGroupMetadata(jid);
+                        if (data && jid) {
+                            store.saveGroupMetadata(jid, data);
+                        }
+                        return data;
+                    } finally {
+                        if (jid) groupMetaInFlight.delete(jid);
+                    }
+                })();
+                if (jid) groupMetaInFlight.set(jid, promise);
+                return await promise;
             };
         }
 
@@ -384,7 +539,9 @@ async function startSesi() {
         }
 
         store.bind(denn.ev);
-        denn.__offlineSyncCleanup = bindOfflineSyncGuard(denn).cleanup;
+        denn.__offlineSyncCleanup = bindOfflineSyncGuard(denn, {
+            onOfflineComplete: () => markSocketConnected()
+        }).cleanup;
         denn.ev.on('creds.update', () => scheduleCredsSave(saveCreds));
 
         let pairingIssuedThisSocket = false;
@@ -477,6 +634,19 @@ async function startSesi() {
                 const streamDetail = lastDisconnect?.error?.data?.tag || lastDisconnect?.error?.data?.attrs?.reason || '';
                 console.log(chalk.red('Koneksi terputus, status:'), statusCode, errMsg ? `| ${errMsg.slice(0, 120)}` : '');
 
+                const isPreOpen516 = statusCode === 516 && !hasEverOpened;
+                if (isPreOpen516) {
+                    cancelPendingCredsSave();
+                    await credsSaveQueue.catch(() => {});
+                    await clearAuth().catch(() => {});
+                    teardownSocket(denn);
+                    if (currentSock === denn) currentSock = null;
+                    pairingCodeRequested = false;
+                    console.log(chalk.red('❌ Registrasi sesi ditolak server WhatsApp (516). Session dibersihkan, restart bot untuk pairing ulang.'));
+                    await gracefulShutdown(0);
+                    return;
+                }
+
                 const isPreOpenPairingTimeout =
                     !hasEverOpened &&
                     usePairingCode &&
@@ -568,6 +738,7 @@ async function startSesi() {
             } else if (connection === 'open') {
                 hasEverOpened = true;
                 lastFrameAt = Date.now();
+                markSocketConnected();
                 if (reconnectTimer) {
                     clearTimeout(reconnectTimer);
                     reconnectTimer = null;
@@ -587,11 +758,16 @@ async function startSesi() {
                 console.log(chalk.cyan('Session Driver:'), store.getDriver());
                 console.log(chalk.green('✅ Sesi stabil, bot siap menerima pesan (24/7).'));
 
+                if (Date.now() - lastSnapshotAt > 6 * 60 * 60 * 1000) {
+                    lastSnapshotAt = Date.now();
+                    try { store.backupSessionSnapshot(); } catch (_) {}
+                }
+
                 try {
                     if (!global.groupHooks) global.groupHooks = {};
-                    const w = await import('./plugins/group/setwelcome.js?t=' + Date.now());
+                    const w = await import('./plugins/group/setwelcome.js');
                     if (w.runWelcome) global.groupHooks.welcome = w.runWelcome;
-                    const g = await import('./plugins/group/setgoodbye.js?t=' + Date.now());
+                    const g = await import('./plugins/group/setgoodbye.js');
                     if (g.runGoodbye) global.groupHooks.goodbye = g.runGoodbye;
                 } catch (_) {}
 
@@ -629,11 +805,11 @@ async function startSesi() {
 
                 if (!global.groupHooks.welcome || !global.groupHooks.goodbye) {
                     try {
-                        const welcomeMod = await import('./plugins/group/setwelcome.js?t=' + Date.now());
+                        const welcomeMod = await import('./plugins/group/setwelcome.js');
                         if (welcomeMod.runWelcome) global.groupHooks.welcome = welcomeMod.runWelcome;
                     } catch (_) {}
                     try {
-                        const goodbyeMod = await import('./plugins/group/setgoodbye.js?t=' + Date.now());
+                        const goodbyeMod = await import('./plugins/group/setgoodbye.js');
                         if (goodbyeMod.runGoodbye) global.groupHooks.goodbye = goodbyeMod.runGoodbye;
                     } catch (_) {}
                 }
@@ -683,8 +859,7 @@ async function startSesi() {
                 }
 
                 if (m.key?.id && sentMessages.has(m.key.id)) continue;
-                if (m.key?.id && store.isMessageProcessed(m.key.remoteJid, m.key.id)) continue;
-                if (m.key?.id) store.markMessageProcessed(m.key.remoteJid, m.key.id);
+                if (m.key?.id && store.isMessageProcessed(m.key.remoteJid, m.key.id, false)) continue;
 
                 Promise.resolve(handler(denn, m)).catch((err) => {
                     if (!err?.message?.includes('Bad MAC')) {
@@ -704,6 +879,8 @@ async function startSesi() {
             }, 10000);
         }
         return null;
+    } finally {
+        isStartingSession = false;
     }
 }
 
@@ -772,12 +949,14 @@ async function handleStatusBroadcast(denn, m) {
     }
 }
 
+const releaseInstanceLock = acquireSingleInstanceLock();
 await startSesi();
 
 const watchdogTimer = setInterval(async () => {
-    if (isGracefulShutdown || reconnectTimer) return;
+    if (isGracefulShutdown || reconnectTimer || isStartingSession) return;
     const sock = currentSock;
     if (!sock || !sock.user) {
+        if (!hasEverOpened) return;
         console.log(chalk.yellow('📡 Watchdog: socket offline, reconnect (creds aman)...'));
         await flushCredsNow();
         void startSesi();
@@ -824,6 +1003,10 @@ backgroundIntervals.push(ramPruneTimer);
 const storageMaintenanceTimer = setInterval(() => {
     store.pruneOldData();
     store.checkpoint();
+    if (Date.now() - lastSnapshotAt > 6 * 60 * 60 * 1000) {
+        lastSnapshotAt = Date.now();
+        try { store.backupSessionSnapshot(); } catch (_) {}
+    }
 }, 60 * 60 * 1000);
 storageMaintenanceTimer.unref?.();
 backgroundIntervals.push(storageMaintenanceTimer);
@@ -848,8 +1031,10 @@ async function gracefulShutdown(exitCode = 0) {
     // Allow WhatsApp server ~800ms to release the session cleanly so immediate restart avoids 440 conflict.
     await new Promise((r) => setTimeout(r, 800));
     store.close();
+    releaseInstanceLock();
     process.exit(exitCode);
 }
+global.gracefulShutdown = gracefulShutdown;
 
 process.on('SIGINT', () => void gracefulShutdown(0));
 process.on('SIGTERM', () => void gracefulShutdown(0));

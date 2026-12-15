@@ -218,7 +218,7 @@ async function scrapeStalkML(input) {
 export default {
     command: ['stalkml', 'mlstalk', 'cekml', 'mlcheck', 'stalkmlbb'],
     category: 'stalker',
-  premium: true,
+    limit: true,
     description: 'Stalk akun Mobile Legends dari ID + Zone',
     execute: async (denn, m, { prefix, command, text }) => {
         if (!text) {

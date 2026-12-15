@@ -7,7 +7,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import AdmZip from 'adm-zip';
 import { getBuffer } from '../../lib/helper.js';
@@ -24,7 +24,8 @@ if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
 const whichPython = () => {
     for (const cmd of ['python3', 'python']) {
         try {
-            const { spawnSync } = require('child_process');
+            const res = spawnSync(cmd, ['--version'], { stdio: 'ignore' });
+            if (!res.error && res.status === 0) return cmd;
         } catch (_) {}
     }
     return 'python3';
@@ -32,7 +33,7 @@ const whichPython = () => {
 
 const runPython = (args, timeoutMs = 120000) => {
     return new Promise((resolve, reject) => {
-        const py = spawn('python3', [SCRIPT_PATH, ...args], {
+        const py = spawn(whichPython(), [SCRIPT_PATH, ...args], {
             cwd: ROOT_DIR,
             stdio: ['ignore', 'pipe', 'pipe']
         });
