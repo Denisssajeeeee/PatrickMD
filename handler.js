@@ -60,8 +60,10 @@ export const loadPlugins = async (dir) => {
     for (const file of files) {
         const fullPath = path.join(dir, file.name);
         if (file.isDirectory()) {
+            if (file.name === 'jadibot') continue;
             await loadPlugins(fullPath);
         } else if (file.name.endsWith('.js') && !file.name.startsWith('_')) {
+            if (fullPath.includes(`${path.sep}jadibot${path.sep}`)) continue;
             try {
                 const pluginUrl = pathToFileURL(fullPath).href + `?update=${Date.now()}`;
                 const module = await import(pluginUrl);
@@ -534,6 +536,9 @@ export const handler = async (denn, m) => {
             store.markMessageProcessed(m.chat, m.key.id, true);
         }
         if (plugin) {
+            if (plugin.category === 'jadibot' || plugin.jadibotOnly === true) {
+                return;
+            }
             if (plugin.groupOnly && !m.isGroup) {
                 return await safeDeliver('❌ Fitur ini hanya bisa digunakan di dalam grup!');
             }
@@ -562,7 +567,7 @@ export const handler = async (denn, m) => {
                     }
                 } catch (_) {}
             }
-            const bypassCommands = ['daftar', 'register'];
+            const bypassCommands = ['daftar', 'register', 'ceksn', 'sn', 'serial', 'cekserial'];
 
             if (!isRegistered && !bypassCommands.includes(command) && !isOwner) {
                 const denyMsg = [

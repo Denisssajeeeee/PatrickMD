@@ -13,15 +13,19 @@ import { sendFakeQuoted } from '../../lib/fakequoted.js';
 
 const API_BASE = 'https://api.nexadev.my.id/api/bratvid2';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-const TIMEOUT_MS = 60000;
+const TIMEOUT_DIRECT_MS = 20000;
+const TIMEOUT_PROXY_MS = 45000;
 const TMP_DIR = path.join(process.cwd(), 'temp');
 
 if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
 
 const PROXIES = [
-    { name: 'Direct', build: (u) => u },
-    { name: 'codetabs', build: (u) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}` },
-    { name: 'allorigins', build: (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}` }
+    { name: 'Direct', build: (u) => u, timeout: TIMEOUT_DIRECT_MS },
+    { name: 'cors.eu.org', build: (u) => `https://cors.eu.org/${u}`, timeout: TIMEOUT_PROXY_MS },
+    { name: 'corsproxy.io', build: (u) => `https://corsproxy.io/?url=${encodeURIComponent(u)}`, timeout: TIMEOUT_PROXY_MS },
+    { name: 'codetabs', build: (u) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`, timeout: TIMEOUT_PROXY_MS },
+    { name: 'allorigins', build: (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`, timeout: TIMEOUT_PROXY_MS },
+    { name: 'thingproxy', build: (u) => `https://thingproxy.freeboard.io/fetch/${u}`, timeout: TIMEOUT_PROXY_MS }
 ];
 
 const isVideoBuf = (buf) => {
@@ -43,20 +47,44 @@ const isImageBuf = (buf) => {
     return false;
 };
 
-const isJsonError = (buf) => {
+const isJsonOrHtml = (buf) => {
     const head = buf.slice(0, 200).toString('utf8').trim().toLowerCase();
-    return head.startsWith('{') || head.startsWith('<!doctype') || head.startsWith('<html');
+    return head.startsWith('{') || head.startsWith('[') || head.startsWith('<!doctype') || head.startsWith('<html');
+};
+
+const extractUrlFromJson = (buf) => {
+    try {
+        const text = buf.toString('utf8');
+        const json = JSON.parse(text);
+        const candidates = [
+            json.url, json.video, json.download, json.data,
+            json.result, json.result?.url, json.result?.video, json.result?.download,
+            json.data?.url, json.data?.video, json.data?.download,
+            json.message
+        ];
+        for (const c of candidates) {
+            if (typeof c === 'string' && /^https?:\/\//i.test(c)) return c;
+        }
+        return null;
+    } catch (_) { return null; }
+};
+
+const buildApiUrl = (text) => {
+    const key = global.nexadevApiKey || global.nexadevKey || '';
+    const params = new URLSearchParams({ text });
+    if (key) params.set('apikey', key);
+    return `${API_BASE}?${params.toString()}`;
 };
 
 const fetchBratVid = async (text) => {
-    const apiUrl = `${API_BASE}?text=${encodeURIComponent(text)}`;
+    const apiUrl = buildApiUrl(text);
     const errors = [];
 
     for (const proxy of PROXIES) {
         try {
             const res = await axios.get(proxy.build(apiUrl), {
                 responseType: 'arraybuffer',
-                timeout: TIMEOUT_MS,
+                timeout: proxy.timeout,
                 maxContentLength: 50 * 1024 * 1024,
                 headers: {
                     'User-Agent': UA,
@@ -68,6 +96,16 @@ const fetchBratVid = async (text) => {
                 maxRedirects: 5
             });
 
+            if (res.status === 403) {
+                errors.push(`${proxy.name}: HTTP 403 (blocked)`);
+                continue;
+            }
+
+            if (res.status === 429) {
+                errors.push(`${proxy.name}: HTTP 429 (rate limit)`);
+                continue;
+            }
+
             if (res.status !== 200) {
                 errors.push(`${proxy.name}: HTTP ${res.status}`);
                 continue;
@@ -75,45 +113,66 @@ const fetchBratVid = async (text) => {
 
             const buf = Buffer.from(res.data || []);
             if (buf.length < 100) {
-                errors.push(`${proxy.name}: buffer kecil`);
+                errors.push(`${proxy.name}: buffer kecil (${buf.length}B)`);
                 continue;
             }
 
-            if (isJsonError(buf)) {
-                try {
-                    const json = JSON.parse(buf.toString('utf8'));
-                    const url = json.url || json.result?.url || json.data?.url || json.video || json.download;
-                    if (url && /^https?:\/\//i.test(url)) {
-                        return { type: 'url', url, via: proxy.name };
-                    }
-                    errors.push(`${proxy.name}: ${json.message || json.error || 'JSON error'}`);
-                    continue;
-                } catch (_) {
-                    errors.push(`${proxy.name}: respons HTML/JSON invalid`);
-                    continue;
-                }
+            if (isJsonOrHtml(buf)) {
+                const url = extractUrlFromJson(buf);
+                if (url) return { type: 'url', url, via: proxy.name };
+                const preview = buf.toString('utf8').slice(0, 120).replace(/\s+/g, ' ');
+                errors.push(`${proxy.name}: bukan media (${preview})`);
+                continue;
             }
 
-            return { type: 'buffer', buffer: buf, via: proxy.name };
+            if (isWebPBuf(buf) || isVideoBuf(buf) || isImageBuf(buf)) {
+                return { type: 'buffer', buffer: buf, via: proxy.name };
+            }
+
+            errors.push(`${proxy.name}: format tidak dikenali`);
         } catch (e) {
-            const msg = e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT' ? 'Timeout' : e.message;
-            errors.push(`${proxy.name}: ${msg.slice(0, 50)}`);
+            const code = e.code || '';
+            const msg = code === 'ECONNABORTED' || code === 'ETIMEDOUT'
+                ? 'Timeout'
+                : code === 'ENOTFOUND' || code === 'EAI_AGAIN'
+                    ? 'DNS gagal'
+                    : code === 'ECONNRESET' || code === 'ECONNREFUSED'
+                        ? 'Koneksi ditolak'
+                        : e.message;
+            errors.push(`${proxy.name}: ${String(msg).slice(0, 60)}`);
         }
     }
 
-    throw new Error(`Semua proxy gagal:\n${errors.slice(0, 3).join('\n')}`);
+    throw new Error(`Semua ${PROXIES.length} jalur gagal:\n${errors.slice(0, 4).join('\n')}`);
 };
 
 const downloadFromUrl = async (url) => {
-    const res = await axios.get(url, {
-        responseType: 'arraybuffer',
-        timeout: TIMEOUT_MS,
-        maxContentLength: 50 * 1024 * 1024,
-        headers: { 'User-Agent': UA, 'Referer': 'https://api.nexadev.my.id/' },
-        validateStatus: () => true
-    });
-    if (res.status !== 200) throw new Error(`Download HTTP ${res.status}`);
-    return Buffer.from(res.data || []);
+    const tryUrls = [
+        url,
+        `https://cors.eu.org/${url}`,
+        `https://corsproxy.io/?url=${encodeURIComponent(url)}`
+    ];
+    let lastErr = null;
+
+    for (const u of tryUrls) {
+        try {
+            const res = await axios.get(u, {
+                responseType: 'arraybuffer',
+                timeout: TIMEOUT_PROXY_MS,
+                maxContentLength: 50 * 1024 * 1024,
+                headers: { 'User-Agent': UA },
+                validateStatus: () => true
+            });
+            if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+            const buf = Buffer.from(res.data || []);
+            if (buf.length < 100) throw new Error('buffer kecil');
+            if (isJsonOrHtml(buf)) throw new Error('response bukan media');
+            return buf;
+        } catch (e) {
+            lastErr = e;
+        }
+    }
+    throw new Error(`Download gagal: ${lastErr?.message || 'unknown'}`);
 };
 
 const videoToWebp = (videoBuffer) => {
@@ -198,21 +257,15 @@ export default {
                 buffer = await downloadFromUrl(result.url);
             }
 
-            if (!buffer || buffer.length < 100) {
-                throw new Error('Buffer hasil kosong');
-            }
-            let stickerBuffer = null;
+            if (!buffer || buffer.length < 100) throw new Error('Buffer hasil kosong');
 
+            let stickerBuffer = null;
             if (isWebPBuf(buffer)) {
-                // Sudah WebP → langsung kirim
                 stickerBuffer = buffer;
-            } else if (isVideoBuf(buffer)) {
-                // Video MP4 → convert ke WebP
-                stickerBuffer = await videoToWebp(buffer);
-            } else if (isImageBuf(buffer)) {
+            } else if (isVideoBuf(buffer) || isImageBuf(buffer)) {
                 stickerBuffer = await videoToWebp(buffer);
             } else {
-                throw new Error('Format response tidak dikenali (bukan video/gambar/WebP)');
+                throw new Error('Format response tidak dikenali');
             }
 
             if (wait?.key?.id) try { await denn.sendMessage(m.chat, { delete: wait.key }); } catch (_) {}

@@ -1,105 +1,168 @@
-/* PatrickMD · getplugins */
-import { sendFakeQuoted } from '../../lib/fakequoted.js';
-async function sendCopyButton(denn, m, code, label = '📋 Copy ID Channel') {
-    try {
-        await denn.sendMessage(m.chat, {
-            text: `🆔 *ID Channel:*\n\`${code}\``,
-            footer: 'Klik tombol di bawah untuk copy',
-            buttons: [
+import { generateWAMessageFromContent, generateMessageIDV2 } from '@rexxhayanasi/elaina-baileys'
+import { sendFakeQuoted } from '../../lib/fakequoted.js'
+
+async function sendIdWithCopy(denn, m, { title, bodyLines, copyItems }) {
+  const bodyText = bodyLines.join('\n')
+  const buttons = (copyItems || []).map((item) => ({
+    name: 'cta_copy',
+    buttonParamsJson: JSON.stringify({
+      display_text: item.label,
+      copy_code: item.code,
+      id: `copy_${item.code}`.slice(0, 30)
+    })
+  }))
+
+  try {
+    const interactiveMessage = {
+      body: { text: bodyText },
+      footer: { text: global.namabot || 'PatrickMD' },
+      nativeFlowMessage: {
+        buttons:
+          buttons.length > 0
+            ? buttons
+            : [
                 {
-                    name: 'cta_copy',
-                    buttonParamsJson: JSON.stringify({
-                        display_text: label,
-                        copy_code: code
-                    })
+                  name: 'cta_copy',
+                  buttonParamsJson: JSON.stringify({
+                    display_text: 'Copy',
+                    copy_code: copyItems?.[0]?.code || ''
+                  })
                 }
-            ],
-            headerType: 1
-        }, { quoted: m });
-    } catch (e) {
-        await denn.sendMessage(m.chat, {
-            text: `📋 *Copy ID Channel:*\n\`${code}\``
-        }, { quoted: m });
+              ]
+      }
     }
+
+    const msg = generateWAMessageFromContent(
+      m.chat,
+      {
+        viewOnceMessage: {
+          message: {
+            messageContextInfo: {
+              deviceListMetadata: {},
+              deviceListMetadataVersion: 2
+            },
+            interactiveMessage
+          }
+        }
+      },
+      { userJid: denn.user?.id || denn.user?.lid }
+    )
+
+    await denn.relayMessage(m.chat, msg.message, {
+      messageId: msg.key?.id || generateMessageIDV2(denn.user?.id),
+      additionalNodes: [
+        {
+          tag: 'biz',
+          attrs: {},
+          content: [
+            {
+              tag: 'interactive',
+              attrs: { type: 'native_flow', v: '1' },
+              content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }]
+            }
+          ]
+        }
+      ]
+    })
+    return true
+  } catch (_) {
+    try {
+      await denn.relayMessage(
+        m.chat,
+        {
+          viewOnceMessage: {
+            message: {
+              interactiveMessage: {
+                body: { text: bodyText },
+                footer: { text: global.namabot || 'PatrickMD' },
+                nativeFlowMessage: { buttons }
+              }
+            }
+          }
+        },
+        {}
+      )
+      return true
+    } catch {
+      await sendFakeQuoted(denn, m, bodyText, { title: title || 'ID Channel' })
+      return false
+    }
+  }
 }
 
 export default {
-    command: ['idch', 'cekidch'],
-    category: 'main',
-    execute: async (denn, m, { prefix, command, text }) => {
-        console.log('[IDCH] Command dipanggil. Text:', text);
-        if (!text) {
-            if (m.chat.endsWith('@newsletter')) {
-                await sendFakeQuoted(denn, m, 
-                    `🆔 *ID CHANNEL INI:*\n\`${m.chat}\``,
-                    { title: 'ID Channel', body: 'Berhasil diambil dari chat ini' }
-                );
-                return sendCopyButton(denn, m, m.chat);
-            }
-            return sendFakeQuoted(denn, m, 
-                `🆔 *CEK ID CHANNEL WHATSAPP*\n\n` +
-                `*Format:* ${prefix + command} <link_channel>\n` +
-                `*Contoh:* ${prefix + command} https://whatsapp.com/channel/0029Vb8vySGAYlUMLcZVFT3d`,
-                { title: 'Cek ID Channel', body: 'Masukkan link channel WhatsApp' }
-            );
-        }
-
-        let inviteCode = text.trim();
-        const match = text.match(/whatsapp\.com\/channel\/([a-zA-Z0-9_-]+)/i);
-        if (match) {
-            inviteCode = match[1];
-        }
-        
-        console.log('[IDCH] Mencoba mengambil metadata untuk:', inviteCode);
-
-        const wait = await sendFakeQuoted(denn, m, '⏳ Mengambil ID Channel...', {
-            title: 'Cek ID Channel', body: 'Menghubungi server WhatsApp...'
-        }).catch(() => null);
-
-        try {
-            if (typeof denn.newsletterMetadata !== 'function') {
-                throw new Error('Fungsi newsletterMetadata tidak tersedia di Baileys ini.');
-            }
-
-            const metadata = await denn.newsletterMetadata("invite", inviteCode);
-            console.log('[IDCH] Metadata Response:', JSON.stringify(metadata, null, 2));
-            
-            if (wait?.key?.id) {
-                try { await denn.sendMessage(m.chat, { delete: wait.key }); } catch (_) {}
-            }
-
-            if (!metadata || !metadata.id) {
-                throw new Error('Metadata kosong. Pastikan link channel masih aktif / tidak expired.');
-            }
-
-            await sendFakeQuoted(denn, m, 
-                `✅ *BERHASIL MENGAMBIL ID CHANNEL*\n\n` +
-                `📛 *Nama Channel:* ${metadata.name || '-'}\n` +
-                `🆔 *ID Channel:* \`${metadata.id}\`\n` +
-                `🔗 *Kode Invite:* \`${inviteCode}\``,
-                { title: 'ID Channel Ditemukan', body: metadata.name || 'Berhasil diambil' }
-            );
-
-            await sendCopyButton(denn, m, metadata.id, '📋 Copy ID Channel');
-await sendCopyButton(denn, m, inviteCode, '📋 Copy Kode Invite');
-
-            // Opsional: kalau mau tombol copy kode invite juga, aktifkan baris bawah ini
-            // await sendCopyButton(denn, m, inviteCode, '📋 Copy Kode Invite');
-
-        } catch (e) {
-            if (wait?.key?.id) {
-                try { await denn.sendMessage(m.chat, { delete: wait.key }); } catch (_) {}
-            }
-            console.error('[IDCH Error]', e);
-            
-            await sendFakeQuoted(denn, m, 
-                `⚠️ *Gagal mengambil ID lengkap dari server WA.*\n\n` +
-                `Namun, kode invite channel-nya adalah:\n\`${inviteCode}\`\n\n` +
-                `_Error: ${e.message}_`,
-                { title: 'IDCH Parsial', body: 'Hanya kode invite yang didapat' }
-            );
-
-            await sendCopyButton(denn, m, inviteCode, '📋 Copy Kode Invite');
-        }
+  command: ['idch', 'cekidch'],
+  category: 'main',
+  help: ['<link channel>'],
+  execute: async (denn, m, { prefix, command, text }) => {
+    if (!text) {
+      if (String(m.chat || '').endsWith('@newsletter')) {
+        return sendIdWithCopy(denn, m, {
+          title: 'ID Channel',
+          bodyLines: [
+            `*ID CHANNEL INI*`,
+            '',
+            `ID: \`${m.chat}\``,
+            '',
+            `_Tekan tombol Copy di bawah._`
+          ],
+          copyItems: [{ label: 'Copy ID Channel', code: m.chat }]
+        })
+      }
+      return sendFakeQuoted(
+        denn,
+        m,
+        `*CEK ID CHANNEL*\n\nFormat:\n\`${prefix}${command} <link_channel>\`\n\nContoh:\n\`${prefix}${command} https://whatsapp.com/channel/0029Vb...\``,
+        { title: 'Cek ID Channel', body: 'Masukkan link' }
+      )
     }
-};
+
+    let inviteCode = text.trim()
+    const match = text.match(/whatsapp\.com\/channel\/([a-zA-Z0-9_-]+)/i)
+    if (match) inviteCode = match[1]
+
+    await sendFakeQuoted(denn, m, 'Mengambil data channel...', {
+      title: 'Cek ID Channel',
+      body: 'Loading'
+    }).catch(() => null)
+
+    try {
+      if (typeof denn.newsletterMetadata !== 'function') {
+        throw new Error('newsletterMetadata tidak tersedia di Baileys ini')
+      }
+      const metadata = await denn.newsletterMetadata('invite', inviteCode)
+      if (!metadata?.id) throw new Error('Metadata kosong / link expired')
+
+      return sendIdWithCopy(denn, m, {
+        title: 'ID Channel',
+        bodyLines: [
+          `*ID CHANNEL*`,
+          '',
+          `Nama : ${metadata.name || '-'}`,
+          `ID   : \`${metadata.id}\``,
+          `Kode : \`${inviteCode}\``,
+          '',
+          `_Tekan tombol untuk menyalin._`
+        ],
+        copyItems: [
+          { label: 'Copy ID Channel', code: metadata.id },
+          { label: 'Copy Kode Invite', code: inviteCode }
+        ]
+      })
+    } catch (e) {
+      return sendIdWithCopy(denn, m, {
+        title: 'ID Channel',
+        bodyLines: [
+          `*Kode Invite*`,
+          '',
+          `\`${inviteCode}\``,
+          '',
+          `Catatan: ${e.message || e}`,
+          '',
+          `_Tombol copy kode invite._`
+        ],
+        copyItems: [{ label: 'Copy Kode Invite', code: inviteCode }]
+      })
+    }
+  }
+}

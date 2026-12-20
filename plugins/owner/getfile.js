@@ -67,7 +67,7 @@ function resolvePath(input) {
 }
 
 export default {
-    command: ['getfile', 'gf', 'cat'],
+    command: ['getfile','cat'],
     category: 'owner',
     execute: async (denn, m, { prefix, command, text, isOwner }) => {
         if (!isOwner) {

@@ -9,7 +9,7 @@
 import axios from 'axios';
 import { sendFakeQuoted } from '../../lib/fakequoted.js';
 
-const TIMEOUT_MS = 180000;
+const TIMEOUT_MS = 180000; // 3 menit, jangan turunin
 
 const react = async (denn, m, emoji) => {
     try {
@@ -19,9 +19,10 @@ const react = async (denn, m, emoji) => {
 
 const getConfig = () => {
     const base = global.rizkyRohanBaseUrl;
-    const key = global.rizkyRohanLyricsApiKey || 'lyricsdev';
+    const key = global.rizkyRohanLyricsApiKey || global.rizkyRohanApiKey;
 
-    if (!base) throw new Error('api belum diisi di settings.js');
+    if (!base) throw new Error('rizkyRohanBaseUrl belum diisi di settings.js');
+    if (!key) throw new Error('rizkyRohanApiKey belum diisi di settings.js');
 
     return {
         apiUrl: `${base.replace(/\/+$/, '')}/api/lyricsdev`,

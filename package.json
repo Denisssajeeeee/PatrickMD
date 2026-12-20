@@ -1,6 +1,6 @@
 {
   "name": "patrick-md",
-  "version": "2.5.0",
+  "version": "3.0.0",
   "main": "index.js",
   "type": "module",
   "scripts": {
@@ -28,6 +28,7 @@
     "node-upload-images": "^1.0.1",
     "pdf-lib": "^1.17.1",
     "pino": "^9.4.0",
+    "qrcode": "^1.5.4",
     "sharp": "^0.33.5",
     "socks-proxy-agent": "^8.0.4",
     "undici": "^7.0.0",

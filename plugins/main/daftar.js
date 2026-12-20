@@ -30,7 +30,6 @@ export default {
             );
         }
 
-        // Pisahkan nama dan umur (umur diambil dari kata terakhir)
         const parts = text.trim().split(' ');
         if (parts.length < 2) {
             return sendFakeQuoted(denn, m, `❌ Format salah!\nGunakan: \`${prefix}daftar <nama> <umur>\``, {
@@ -64,8 +63,8 @@ export default {
             });
         }
 
-        // Generate Serial Number (Format: USER-XXX-YYY)
-        const serial = 'USER-' + crypto.randomBytes(3).toString('hex').toUpperCase() + '-' + crypto.randomBytes(2).toString('hex').toUpperCase();
+        // Generate Serial Number (Format: PATRICK-XXX-YYY)
+        const serial = 'PATRICK-' + crypto.randomBytes(3).toString('hex').toUpperCase() + '-' + crypto.randomBytes(2).toString('hex').toUpperCase();
 
         // Waktu pendaftaran
         const date = new Date();
@@ -76,15 +75,27 @@ export default {
             year: 'numeric' 
         });
 
-        // Simpan ke database
         const userData = {
             name,
             age,
             serial,
-            registeredAt: date.toISOString()
+            registeredAt: date.toISOString(),
+            jid
         };
 
-        if (saveUser(jid, userData)) {
+        const keys = new Set([jid]);
+        if (m.senderAlt) keys.add(m.senderAlt);
+        if (m.key?.participantAlt) keys.add(m.key.participantAlt);
+        if (m.key?.remoteJidAlt && !String(m.chat || '').endsWith('@g.us')) keys.add(m.key.remoteJidAlt);
+        const digits = String(jid).split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (digits.length >= 10 && digits.length <= 15) keys.add(digits + '@s.whatsapp.net');
+
+        let saved = false;
+        for (const k of keys) {
+            if (k && saveUser(k, { ...userData, jid: k })) saved = true;
+        }
+
+        if (saved) {
             await sendFakeQuoted(denn, m, 
                 `✅ *PENDAFTARAN BERHASIL*\n\n` +
                 `👤 *Nama:* ${name}\n` +

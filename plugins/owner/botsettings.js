@@ -11,7 +11,7 @@ export default {
           `🤖 *Auto Typing* : ${st(global.autotyping)}\n` +
           `🎭 *Random React* : ${st(global.randomreact)}\n` +
           `📖 *Auto Read SW* : ${st(global.autoreadsw)}\n` +
-          `💖 *Auto Like SW* : ${st(global.autolikesw)}\n\n` +
+          `💖 *Auto React SW* : ${st(global.autolikesw)}\n\n` +
           `_Gunakan ${prefix} <fitur> on/off untuk mengubah_`
           
         await m.reply(txt)
