@@ -1,5 +1,5 @@
 /*          Bot   Settings                         */
-export const owner = "628xxx"
+export const owner = "6285788309825"
 export const namabot = "PatrickMD"
 export const namaowner = "DennCode"
 export const idch = "120xxxx@newsletter"
@@ -34,7 +34,6 @@ export const nexadevApiKey = ""
 export const jereApiKey = ""
 export const izzxdApiKey = ""
 export const rizkyRohanApiKey = ""
-
 /* API Gemini (Untuk Logika Patrick) */
 export const geminiApiKey = ""
 

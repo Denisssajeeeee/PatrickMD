@@ -1,3 +1,4 @@
+
 {
   "name": "patrick-md",
   "version": "3.0.0",
@@ -24,6 +25,7 @@
     "https-proxy-agent": "^7.0.5",
     "javascript-obfuscator": "^5.11.0",
     "libphonenumber-js": "^1.13.17",
+    "node-datachannel": "^0.33.7",
     "node-fetch": "^3.3.2",
     "node-upload-images": "^1.0.1",
     "pdf-lib": "^1.17.1",

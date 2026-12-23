@@ -57,7 +57,7 @@ async function dmRole(denn, jid, room) {
 export default {
   command: ['undercover', 'uc'],
   category: 'game',
-  help: ['undercover', 'undercover buat', 'undercover vote @user'],
+  help: ['<join|create|rules|leave>'],
   group: true,
   execute: async (denn, m, { prefix, command, text, args, isOwner }) => {
     if (!m.isGroup) {

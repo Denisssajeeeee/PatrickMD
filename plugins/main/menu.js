@@ -211,7 +211,7 @@ export default {
 │ ◈ Uptime : ${uptime}
 │ ◈ OS     : ${platform}
 │ ◈ RAM    : ${ram}
-│ ◈ Fitur  : ${totalFitur} Command
+│ ◈ Command  : ${totalFitur} Command
 └──────────────
 
 ┌─ Keterangan ─┐
